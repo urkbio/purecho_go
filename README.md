@@ -14,7 +14,9 @@ Open `http://127.0.0.1:5000`. On a new database, the first administrator passwor
 
 If you lose the administrator password, stop the app, enter its deployment directory, and run the executable with `-reset-admin-password`. It prompts twice for a new password (input is hidden), updates the admin password in `data/blog.db`, and exits. In Windows PowerShell run `.\purecho-go-windows-amd64.exe -reset-admin-password`. On Linux run `./purecho-go-linux-amd64 -reset-admin-password`. If your data directory is elsewhere, pass the same `-data <directory>` option used by the normal app. Start the app normally afterward. Passwords must be at least 8 characters.
 
-If the current working directory contains `templates/`, the app uses that directory for `.env`, templates, static files, and default `data/`; otherwise it uses the executable's directory. The first run creates `data/blog.db`, `data/backups/`, and a persistent `data/secret.key` in development mode. The database uses SQLite WAL mode. Keep the executable, `.env`, `templates/`, `static/`, and `data/` together when moving the app. The app listens on `0.0.0.0:5000` by default; change this with `-addr :8080`.
+If the current working directory contains `templates/`, the app uses that directory for `.env`, templates, static files, and default `data/`; otherwise it uses the executable's directory. The first run creates `data/blog.db`, `data/backups/`, and a persistent `data/secret.key` in development mode. The database uses SQLite WAL mode. Keep the executable, `.env`, `templates/`, `static/`, and `data/` together when moving the app. The app listens on `0.0.0.0:5000` by default.
+
+Set `LISTEN_ADDR=127.0.0.1:5001` in `.env` to change the listening address for both foreground and background runs. Use `0.0.0.0:5001` if clients connect directly from other machines. A process environment value overrides `.env`, and an explicit `-addr` overrides both. `SITE_URL` remains the public URL of the blog.
 
 ### Run in the background
 

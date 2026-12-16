@@ -59,13 +59,13 @@ func run(args []string) error {
 }
 
 func parseOptions(args []string) (options, error) {
-	opts := options{command: "run", addr: "0.0.0.0:5000", dataDir: "./data", templateDir: "./templates", staticDir: "./static"}
+	opts := options{command: "run", dataDir: "./data", templateDir: "./templates", staticDir: "./static"}
 	if len(args) > 0 && (args[0] == "start" || args[0] == "stop" || args[0] == "status") {
 		opts.command, args = args[0], args[1:]
 	}
 	fs := flag.NewFlagSet("purecho-go", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	fs.StringVar(&opts.addr, "addr", opts.addr, "HTTP listen address")
+	fs.StringVar(&opts.addr, "addr", opts.addr, "override LISTEN_ADDR (default "+config.DefaultListenAddr+")")
 	fs.StringVar(&opts.dataDir, "data", opts.dataDir, "database, backups and process files directory")
 	fs.StringVar(&opts.templateDir, "templates", opts.templateDir, "Go HTML template directory")
 	fs.StringVar(&opts.staticDir, "static", opts.staticDir, "static asset directory")
@@ -139,6 +139,10 @@ func runServer(opts options) error {
 	if err != nil {
 		return err
 	}
+	addr := cfg.ListenAddr
+	if opts.addr != "" {
+		addr = opts.addr
+	}
 	password, err := db.CreateInitialAdminIfNeeded()
 	if err != nil {
 		return err
@@ -151,15 +155,15 @@ func runServer(opts options) error {
 		return err
 	}
 	server := &http.Server{
-		Addr: opts.addr, Handler: manager.Handler(),
+		Addr: addr, Handler: manager.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       5 * time.Minute,
 		WriteTimeout:      10 * time.Minute,
 		IdleTimeout:       60 * time.Second,
 	}
-	listener, err := net.Listen("tcp", opts.addr)
+	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		return err
+		return fmt.Errorf("listen on %q: %w", addr, err)
 	}
 	defer listener.Close()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -170,7 +174,7 @@ func runServer(opts options) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("Purecho Go listening on http://%s", opts.addr)
+	log.Printf("Purecho Go listening on http://%s", listener.Addr())
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(listener) }()
 	select {

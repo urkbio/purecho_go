@@ -322,7 +322,10 @@ func startManaged(opts options) error {
 		logFile.Close()
 		return err
 	}
-	args := []string{"-addr", opts.addr, "-data", opts.dataDir, "-templates", opts.templateDir, "-static", opts.staticDir}
+	args := []string{"-data", opts.dataDir, "-templates", opts.templateDir, "-static", opts.staticDir}
+	if opts.addr != "" {
+		args = append(args, "-addr", opts.addr)
+	}
 	cmd := exec.Command(exe, args...)
 	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = opts.baseDir, devNull, logFile, logFile
 	configureBackgroundProcess(cmd)

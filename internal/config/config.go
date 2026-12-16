@@ -13,8 +13,11 @@ import (
 
 type Config struct {
 	Title, Description, SiteURL, FaviconURL, Secret string
+	ListenAddr                                      string
 	Production                                      bool
 }
+
+const DefaultListenAddr = "0.0.0.0:5000"
 
 // Load reads a project-root .env file without replacing variables supplied by
 // the process environment. The secret.key file is a development fallback only.
@@ -49,12 +52,18 @@ func Load(projectDir, dataDir string) (Config, error) {
 		}
 	}
 
+	listenAddr := strings.TrimSpace(get("LISTEN_ADDR", ""))
+	if listenAddr == "" {
+		listenAddr = DefaultListenAddr
+	}
+
 	return Config{
 		Title:       get("SITE_TITLE", "PurEcho"),
 		Description: get("SITE_DESCRIPTION", "A simple blog powered by Flask"),
 		SiteURL:     get("SITE_URL", "http://localhost:5000"),
 		FaviconURL:  get("FAVICON_URL", "https://media.235421.xyz/favicon.ico"),
 		Secret:      secret,
+		ListenAddr:  listenAddr,
 		Production:  production,
 	}, nil
 }
