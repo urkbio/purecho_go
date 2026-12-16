@@ -6,15 +6,9 @@
   <div class="form-group"><label for="title">标题：</label><input type="text" id="title" name="title" value="{{.Post.Title}}" required></div>
   <div class="form-group"><label for="slug">URL 标识：</label><input type="text" id="slug" name="slug" value="{{.FormURL}}"><small>独立页面可填完整的 HTTP 或 HTTPS 地址。普通页面改为外链时会释放原有标识。清除已有外链并填写正文，可恢复为普通页面。</small></div>
   <div class="form-group"><label for="content">内容：</label><textarea id="content" name="content" rows="10" cols="50">{{.Post.Content}}</textarea></div>
-  <div class="form-group" id="tags-group" data-hide-for-page="true" {{if .Post.IsPage}}hidden{{end}}><label for="tags">标签（用逗号分隔）：</label><div class="tags-input-container"><input type="text" id="tags" name="tags" value="{{range $i,$t:=.Post.Tags}}{{if $i}},{{end}}{{$t.Name}}{{end}}" {{if .Post.IsPage}}disabled{{end}}><div id="tags-suggestions" class="tags-suggestions"></div></div></div>
+  {{template "admin-tags-field" .}}
   <div class="form-group"><label><input type="checkbox" name="is_page" value="1" {{if .Post.IsPage}}checked{{end}}> 作为独立页面</label></div>
   <button type="submit">保存修改</button> <a href="{{.ReturnTo}}" class="button">返回管理页面</a>
 </form>
 <script src="/static/admin.js" defer></script>
-<style>
-.tags-input-container { position: relative; }
-.tags-suggestions { position: absolute; top: 100%; left: 0; width: 100%; max-height: 200px; overflow-y: auto; background: white; border: 1px solid #ccc; border-top: none; border-radius: 0 0 4px 4px; box-shadow: 0 2px 5px rgba(0,0,0,.1); z-index: 10; display: none; }
-.suggestion-item { padding: 8px 12px; cursor: pointer; }
-.suggestion-item:hover { background-color: #f5f5f5; }
-</style>
 {{end}}

@@ -50,6 +50,7 @@ func (s *Store) EnsureSchema() error {
 		`CREATE TABLE IF NOT EXISTS tag (id INTEGER PRIMARY KEY, name VARCHAR(50) UNIQUE NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS post_tags (post_id INTEGER NOT NULL REFERENCES post(id), tag_id INTEGER NOT NULL REFERENCES tag(id), PRIMARY KEY (post_id, tag_id))`,
 		`CREATE TABLE IF NOT EXISTS admin_password (id INTEGER PRIMARY KEY, password_hash VARCHAR(256))`,
+		`CREATE TABLE IF NOT EXISTS admin_session (token TEXT PRIMARY KEY, password_binding TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
 	}
 	for _, q := range queries {
 		if _, err := s.DB.Exec(q); err != nil {
@@ -57,6 +58,9 @@ func (s *Store) EnsureSchema() error {
 		}
 	}
 	if _, err := s.DB.Exec(`CREATE INDEX IF NOT EXISTS post_type_created_id ON post(is_page, created_at DESC, id ASC)`); err != nil {
+		return err
+	}
+	if _, err := s.DB.Exec(`CREATE INDEX IF NOT EXISTS post_effective_type_created_id ON post(COALESCE(is_page,0), created_at DESC, id ASC)`); err != nil {
 		return err
 	}
 	// Databases made by older PurEcho revisions may not have this column.
@@ -69,10 +73,6 @@ func (s *Store) EnsureSchema() error {
 	return nil
 }
 
-func (s *Store) EnsureAdmin() error {
-	_, err := s.DB.Exec(`CREATE TABLE IF NOT EXISTS admin_password (id INTEGER PRIMARY KEY, password_hash VARCHAR(256))`)
-	return err
-}
 func (s *Store) CreateInitialAdminIfNeeded() (string, error) {
 	var n int
 	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM admin_password`).Scan(&n); err != nil {
@@ -129,54 +129,20 @@ type Reader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func (s *Store) ListPosts(ctx context.Context, pages bool, order string) ([]model.Post, error) {
-	return ListPosts(ctx, s.DB, pages, order)
-}
-
-func ListPosts(ctx context.Context, db Reader, pages bool, order string) ([]model.Post, error) {
-	if order != "updated" {
-		order = "created"
-	}
-	col := "created_at"
-	if order == "updated" {
-		col = "updated_at"
-	}
-	out, err := readPosts(ctx, db, `SELECT id,title,content,plain_text,created_at,updated_at,is_page,slug,external_url FROM post WHERE is_page=? ORDER BY `+col+` DESC,id ASC`, pages)
-	if err != nil {
-		return nil, err
-	}
-	return out, PopulateTags(ctx, db, out)
-}
 func (s *Store) GetPost(ctx context.Context, slug string, page bool) (model.Post, error) {
-	p, err := scanPost(s.DB.QueryRowContext(ctx, `SELECT id,title,content,plain_text,created_at,updated_at,is_page,slug,external_url FROM post WHERE slug=? AND is_page=?`, slug, page))
-	if err != nil {
-		return p, err
-	}
-	err = loadTags(ctx, s.DB, &p)
-	return p, err
+	return s.postWithTags(ctx, s.DB.QueryRowContext(ctx, `SELECT id,title,content,plain_text,created_at,updated_at,is_page,slug,external_url FROM post WHERE slug=? AND COALESCE(is_page,0)=? ORDER BY id LIMIT 1`, slug, page))
 }
 func (s *Store) GetByID(ctx context.Context, id int64) (model.Post, error) {
-	p, err := scanPost(s.DB.QueryRowContext(ctx, `SELECT id,title,content,plain_text,created_at,updated_at,is_page,slug,external_url FROM post WHERE id=?`, id))
+	return s.postWithTags(ctx, s.DB.QueryRowContext(ctx, `SELECT id,title,content,plain_text,created_at,updated_at,is_page,slug,external_url FROM post WHERE id=?`, id))
+}
+func (s *Store) postWithTags(ctx context.Context, row scanner) (model.Post, error) {
+	p, err := scanPost(row)
 	if err != nil {
 		return p, err
 	}
-	err = loadTags(ctx, s.DB, &p)
-	return p, err
-}
-func loadTags(ctx context.Context, db Reader, p *model.Post) error {
-	rows, err := db.QueryContext(ctx, `SELECT t.id,t.name FROM tag t JOIN post_tags pt ON t.id=pt.tag_id WHERE pt.post_id=? ORDER BY t.name`, p.ID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var t model.Tag
-		if err := rows.Scan(&t.ID, &t.Name); err != nil {
-			return err
-		}
-		p.Tags = append(p.Tags, t)
-	}
-	return rows.Err()
+	posts := []model.Post{p}
+	err = PopulateTags(ctx, s.DB, posts)
+	return posts[0], err
 }
 func (s *Store) Tags(ctx context.Context) ([]model.Tag, error) {
 	return Tags(ctx, s.DB)
@@ -210,9 +176,9 @@ type scanner interface{ Scan(...any) error }
 
 func scanPost(row scanner) (model.Post, error) {
 	var p model.Post
-	var created, updated sql.NullString
+	var created, updated, slug sql.NullString
 	var page sql.NullBool
-	err := row.Scan(&p.ID, &p.Title, &p.Content, &p.PlainText, &created, &updated, &page, &p.Slug, &p.ExternalURL)
+	err := row.Scan(&p.ID, &p.Title, &p.Content, &p.PlainText, &created, &updated, &page, &slug, &p.ExternalURL)
 	if err != nil {
 		return p, err
 	}
@@ -225,6 +191,7 @@ func scanPost(row scanner) (model.Post, error) {
 		p.CreatedAt = p.UpdatedAt
 	}
 	p.IsPage = page.Bool
+	p.Slug = slug.String
 	return p, nil
 }
 func parseTime(v string) time.Time {
@@ -240,8 +207,9 @@ func ValidSlug(v string) bool {
 	if v == "" {
 		return false
 	}
-	for _, r := range v {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
 			return false
 		}
 	}
@@ -257,15 +225,17 @@ func ValidExternalURL(value string) bool {
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil
 }
 
-func (s *Store) SavePost(ctx context.Context, p model.Post, tags []string) error {
-	if !ValidSlug(p.Slug) {
+var ErrDuplicateSlug = errors.New("slug is already in use")
+
+// SavePost fills in the persisted ID and slug after a successful commit.
+func (s *Store) SavePost(ctx context.Context, post *model.Post, tags []string) error {
+	p := *post
+	autoSlug := p.ID == 0 && p.Slug == ""
+	if !autoSlug && !ValidSlug(p.Slug) {
 		return fmt.Errorf("invalid slug")
 	}
 	if p.ExternalURL != "" && (!p.IsPage || !ValidExternalURL(p.ExternalURL)) {
 		return fmt.Errorf("invalid external page URL")
-	}
-	if p.IsPage {
-		tags = nil
 	}
 	p.PlainText = markdown.Plain(p.Content)
 	now := time.Now().In(time.FixedZone("CST", 8*3600))
@@ -279,50 +249,52 @@ func (s *Store) SavePost(ctx context.Context, p model.Post, tags []string) error
 	}
 	defer tx.Rollback()
 	if p.ID == 0 {
-		res, e := tx.ExecContext(ctx, `INSERT INTO post(title,content,plain_text,created_at,updated_at,is_page,slug,external_url) VALUES(?,?,?,?,?,?,?,?)`, p.Title, p.Content, p.PlainText, formatTime(p.CreatedAt), formatTime(p.UpdatedAt), p.IsPage, p.Slug, p.ExternalURL)
-		if e != nil {
-			return e
-		}
-		p.ID, e = res.LastInsertId()
-		if e != nil {
-			return e
+		err = insertPost(ctx, tx, &p, autoSlug)
+		if err != nil {
+			return err
 		}
 	} else {
-		if _, err = tx.ExecContext(ctx, `UPDATE post SET title=?,content=?,plain_text=?,updated_at=?,is_page=?,slug=?,external_url=? WHERE id=?`, p.Title, p.Content, p.PlainText, formatTime(p.UpdatedAt), p.IsPage, p.Slug, p.ExternalURL, p.ID); err != nil {
+		var id int64
+		err = tx.QueryRowContext(ctx, `UPDATE post SET title=?,content=?,plain_text=?,updated_at=?,is_page=?,slug=?,external_url=?
+			WHERE id=? AND NOT EXISTS (SELECT 1 FROM post WHERE slug=? AND id<>?) RETURNING id`,
+			p.Title, p.Content, p.PlainText, formatTime(p.UpdatedAt), p.IsPage, p.Slug, p.ExternalURL, p.ID, p.Slug, p.ID).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDuplicateSlug
+		}
+		if err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `DELETE FROM post_tags WHERE post_id=?`, p.ID); err != nil {
 			return err
 		}
 	}
-	for _, name := range unique(tags) {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO tag(name) VALUES(?)`, name); err != nil {
-			return err
-		}
-		var id int64
-		if err = tx.QueryRowContext(ctx, `SELECT id FROM tag WHERE name=?`, name).Scan(&id); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO post_tags(post_id,tag_id) VALUES(?,?)`, p.ID, id); err != nil {
-			return err
-		}
+	if err := AttachPostTags(ctx, tx, p.ID, p.IsPage, tags); err != nil {
+		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	*post = p
+	return nil
 }
-func unique(in []string) []string {
-	seen := map[string]bool{}
-	out := []string{}
-	for _, x := range in {
-		if !seen[x] {
-			seen[x] = true
-			out = append(out, x)
-		}
+
+func insertPost(ctx context.Context, tx *sql.Tx, p *model.Post, autoSlug bool) error {
+	// The check and insert share one SQLite write statement, including on older schemas without UNIQUE(slug).
+	const query = `INSERT INTO post(title,content,plain_text,created_at,updated_at,is_page,slug,external_url)
+		SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM post WHERE slug=?) RETURNING id`
+	if autoSlug {
+		p.Slug = p.CreatedAt.Local().Format("2006-01-02-150405")
 	}
-	return out
+	for base, suffix := p.Slug, 2; ; suffix++ {
+		err := tx.QueryRowContext(ctx, query, p.Title, p.Content, p.PlainText, formatTime(p.CreatedAt), formatTime(p.UpdatedAt), p.IsPage, p.Slug, p.ExternalURL, p.Slug).Scan(&p.ID)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if !autoSlug {
+			return ErrDuplicateSlug
+		}
+		p.Slug = fmt.Sprintf("%s-%d", base, suffix)
+	}
 }
 func (s *Store) DeletePost(ctx context.Context, id int64) error {
 	tx, e := s.DB.BeginTx(ctx, nil)

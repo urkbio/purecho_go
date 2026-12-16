@@ -2,7 +2,6 @@ package search
 
 import (
 	"regexp"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -45,21 +44,6 @@ func (m Matcher) Match(post model.Post) model.SearchResult {
 	}
 }
 
-func Search(posts []model.Post, query string) []model.SearchResult {
-	matcher := NewMatcher(query)
-	if matcher.pattern == nil {
-		return nil
-	}
-	results := make([]model.SearchResult, 0)
-	for _, post := range posts {
-		if result := matcher.Match(post); result.Score > 0 {
-			results = append(results, result)
-		}
-	}
-	// Stable sorting preserves the caller's descending timestamp order on ties.
-	sort.SliceStable(results, func(i, j int) bool { return results[i].Score > results[j].Score })
-	return results
-}
 func segments(s string, p *regexp.Regexp) []model.Segment {
 	idx := p.FindAllStringIndex(s, -1)
 	if len(idx) == 0 {

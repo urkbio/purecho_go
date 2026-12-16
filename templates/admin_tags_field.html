@@ -1,0 +1,9 @@
+{{define "admin-tags-field"}}
+<div class="form-group" id="tags-group" data-hide-for-page="true" {{if .Post.IsPage}}hidden{{end}}>
+  <label for="tags">标签（用逗号分隔）：</label>
+  <div class="tags-input-container">
+    <input type="text" id="tags" name="tags" placeholder="标签1, 标签2" value="{{.FormTags}}" {{if .Post.IsPage}}disabled{{end}}>
+    <div id="tags-suggestions" class="tags-suggestions"></div>
+  </div>
+</div>
+{{end}}

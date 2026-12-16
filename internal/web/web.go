@@ -16,10 +16,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"purecho-go/internal/auth"
@@ -38,12 +38,7 @@ type App struct {
 	localHead            template.HTML
 	staticDir, backupDir string
 	sessions             auth.Manager
-	failures             map[string]failure
-	mu                   sync.Mutex
-}
-type failure struct {
-	count int
-	until time.Time
+	logins               loginLimiter
 }
 
 func New(db *store.Store, cfg config.Config, templateDir, staticDir, backupDir string, sessions auth.Manager) (*App, error) {
@@ -89,7 +84,7 @@ func New(db *store.Store, cfg config.Config, templateDir, staticDir, backupDir s
 		return nil, err
 	}
 	sessions.Secure = sessions.Secure || cfg.Production
-	return &App{db: db, cfg: cfg, templates: t, localHead: localHead, staticDir: staticDir, backupDir: backupDir, sessions: sessions, failures: map[string]failure{}}, nil
+	return &App{db: db, cfg: cfg, templates: t, localHead: localHead, staticDir: staticDir, backupDir: backupDir, sessions: sessions}, nil
 }
 
 func loadLocalHead(path string) (template.HTML, error) {
@@ -150,7 +145,8 @@ func (a *App) ensureCSRF(next http.Handler) http.Handler {
 		isImport := r.URL.Path == "/admin/import"
 		limit := int64(8 << 20)
 		if isImport {
-			limit = 128 << 20
+			// Leave room for multipart headers and the CSRF field.
+			limit = data.MaxBackupBytes + (1 << 20)
 		}
 		if r.ContentLength > limit {
 			http.Error(w, "请求体过大", http.StatusRequestEntityTooLarge)
@@ -187,8 +183,8 @@ func (a *App) isAdmin(r *http.Request) bool {
 	if session == "" {
 		return false
 	}
-	hash, err := a.db.PasswordHash(r.Context())
-	return err == nil && subtle.ConstantTimeCompare([]byte(session), []byte(a.sessions.PasswordSession(hash))) == 1
+	binding, hash, err := a.db.AdminSession(r.Context(), session)
+	return err == nil && subtle.ConstantTimeCompare([]byte(binding), []byte(a.sessions.PasswordSession(hash))) == 1
 }
 func (a *App) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if a.isAdmin(r) {
@@ -219,6 +215,15 @@ func (a *App) renderStatus(w http.ResponseWriter, name string, d model.PageData,
 	d.TemplateName = name
 	// Admin templates are only rendered by handlers that already checked access.
 	d.AdminLayout = strings.HasPrefix(name, "admin_") || name == "edit.html"
+	if !d.AdminLayout {
+		d.Post.Tags = visibleTags(d.Post.Tags)
+		for i := range d.Posts {
+			d.Posts[i].Tags = visibleTags(d.Posts[i].Tags)
+		}
+		for i := range d.SearchResults {
+			d.SearchResults[i].Post.Tags = visibleTags(d.SearchResults[i].Post.Tags)
+		}
+	}
 	var content bytes.Buffer
 	if err := a.templates.ExecuteTemplate(&content, "base.html", d); err != nil {
 		internalError(w, fmt.Errorf("template %s: %w", name, err))
@@ -240,31 +245,30 @@ func (a *App) index(w http.ResponseWriter, r *http.Request) {
 	}
 	d := a.pageData(r, a.cfg.Title)
 	d.Query = strings.TrimSpace(r.URL.Query().Get("q"))
-	current := positiveInt(r.URL.Query().Get("page"), 1)
-	if err := a.loadIndex(r, &d, current); err != nil {
+	page := positiveInt(r.URL.Query().Get("page"), 1)
+	if err := a.loadListing(r, &d, false, false, 16, page); err != nil {
 		internalError(w, err)
 		return
 	}
 	a.render(w, r, "index.html", d)
 }
 
-func (a *App) loadIndex(r *http.Request, d *model.PageData, page int) error {
-	const per = 16
+func (a *App) loadListing(r *http.Request, d *model.PageData, pages, byUpdated bool, per, page int) error {
 	ctx := r.Context()
-	if d.Query != "" {
-		return a.loadSearch(r, d, per, page, false)
+	if d.Query != "" && !pages {
+		return a.loadSearch(r, d, per, page, byUpdated)
 	}
 	tx, err := a.db.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	total, err := store.CountArticles(ctx, tx)
+	total, err := store.CountPosts(ctx, tx, pages)
 	if err != nil {
 		return err
 	}
 	start, _ := setPagination(d, total, per, page)
-	d.Posts, err = store.ArticlePage(ctx, tx, per, start)
+	d.Posts, err = store.PostsPage(ctx, tx, pages, byUpdated, per, start)
 	return err
 }
 
@@ -317,6 +321,12 @@ func (a *App) renderArticle(w http.ResponseWriter, r *http.Request, prefix strin
 		return
 	}
 	p, e := a.db.GetPost(r.Context(), slug, isPage)
+	if !isPage && errors.Is(e, sql.ErrNoRows) {
+		if _, err := a.db.GetPost(r.Context(), slug, true); err == nil {
+			http.Redirect(w, r, "/page/"+url.PathEscape(slug), http.StatusMovedPermanently)
+			return
+		}
+	}
 	if e != nil {
 		http.NotFound(w, r)
 		return
@@ -332,29 +342,26 @@ func (a *App) renderArticle(w http.ResponseWriter, r *http.Request, prefix strin
 }
 func (a *App) tag(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/tag/")
-	posts, e := a.db.PostsByTag(r.Context(), name)
-	if e != nil {
+	if !store.ValidTagName(name) {
 		http.NotFound(w, r)
 		return
 	}
-	tags, e := a.db.Tags(r.Context())
-	if e != nil {
-		internalError(w, e)
+	selected, err := a.db.TagByName(r.Context(), name)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
 		return
 	}
-	var selected *model.Tag
-	for i := range tags {
-		if tags[i].Name == name {
-			selected = &tags[i]
-			break
-		}
+	if err != nil {
+		internalError(w, err)
+		return
 	}
-	if selected == nil {
-		http.NotFound(w, r)
+	posts, err := a.db.PostsByTag(r.Context(), name)
+	if err != nil {
+		internalError(w, err)
 		return
 	}
 	d := a.pageData(r, name+" - "+a.cfg.Title)
-	d.Tag = *selected
+	d.Tag = selected
 	d.Posts = posts
 	a.render(w, r, "tag.html", d)
 }
@@ -365,7 +372,7 @@ func (a *App) tags(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := a.pageData(r, "标签云 - "+a.cfg.Title)
-	d.Tags = ts
+	d.Tags = slices.DeleteFunc(visibleTags(ts), func(tag model.Tag) bool { return tag.Count == 0 })
 	a.render(w, r, "tags.html", d)
 }
 func (a *App) adminRoot(w http.ResponseWriter, r *http.Request) {
@@ -394,19 +401,9 @@ func (a *App) adminList(w http.ResponseWriter, r *http.Request, pages bool) {
 	}
 	d.Query = strings.TrimSpace(r.URL.Query().Get("q"))
 	page := positiveInt(r.URL.Query().Get("page"), 1)
-	if d.Query != "" && !pages {
-		if err := a.loadSearch(r, &d, 10, page, true); err != nil {
-			internalError(w, err)
-			return
-		}
-	} else {
-		posts, err := a.db.ListPosts(r.Context(), pages, "updated")
-		if err != nil {
-			internalError(w, err)
-			return
-		}
-		d.Posts = posts
-		paginate(&d, 10, page)
+	if err := a.loadListing(r, &d, pages, true, 10, page); err != nil {
+		internalError(w, err)
+		return
 	}
 	a.render(w, r, "admin_posts.html", d)
 }
@@ -415,20 +412,13 @@ func (a *App) write(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, "表单错误", 400)
-			return
-		}
-		tags := splitTags(r.FormValue("tags"))
 		rawURL := strings.TrimSpace(r.PostForm.Get("slug"))
-		p, message := postFromForm(r, model.Post{}, rawURL)
-		if message == "" && a.db.SavePost(r.Context(), p, tags) != nil {
-			message = "保存失败，请检查 URL 标识是否已被使用"
-		}
+		p, message := a.savePostForm(r, model.Post{}, rawURL)
 		if message != "" {
 			d := a.pageData(r, "撰写内容")
 			d.Post = p
 			d.FormURL = rawURL
+			d.FormTags = r.PostForm.Get("tags")
 			d.Flash = message
 			a.render(w, r, "admin_write.html", d)
 			return
@@ -438,6 +428,31 @@ func (a *App) write(w http.ResponseWriter, r *http.Request) {
 	}
 	d := a.pageData(r, "撰写内容")
 	a.render(w, r, "admin_write.html", d)
+}
+
+func (a *App) savePostForm(r *http.Request, previous model.Post, field string) (model.Post, string) {
+	p, message := postFromForm(r, previous, field)
+	if message != "" {
+		return p, message
+	}
+	tags := strings.Split(r.PostForm.Get("tags"), ",")
+	if !p.IsPage {
+		for _, tag := range tags {
+			if strings.TrimSpace(tag) != "" && !store.ValidTagName(tag) {
+				return p, "标签不能使用单个点或两个点"
+			}
+		}
+	}
+	err := a.db.SavePost(r.Context(), &p, tags)
+	switch {
+	case errors.Is(err, store.ErrDuplicateSlug):
+		return p, "URL 标识已被使用"
+	case err != nil:
+		log.Printf("save post: %v", err)
+		return p, "保存失败，请稍后再试"
+	default:
+		return p, ""
+	}
 }
 
 func postFromForm(r *http.Request, previous model.Post, field string) (model.Post, string) {
@@ -456,13 +471,13 @@ func postFromForm(r *http.Request, previous model.Post, field string) (model.Pos
 			p.Slug = fmt.Sprintf("link-%d", time.Now().UnixNano())
 		}
 	case field == "" && p.ID == 0:
-		p.Slug = time.Now().Format("2006-01-02-150405")
+		// The store allocates the slug together with the new row.
 	case field == "" && p.IsPage && previous.ExternalURL != "":
 		// Clearing an external destination restores the page at its existing URL.
 	case store.ValidSlug(field):
 		p.Slug = field
 	default:
-		return p, "请填写有效的 URL 标识，独立页面也可以填写完整的 HTTP 或 HTTPS 地址"
+		return p, "URL 标识只允许英文字母、数字、下划线和连字符。独立页面也可以填写完整的 HTTP 或 HTTPS 地址"
 	}
 	if p.Title == "" {
 		return p, "请填写标题"
@@ -496,10 +511,7 @@ func (a *App) edit(w http.ResponseWriter, r *http.Request) {
 			returnTo = requested
 		}
 		rawURL := strings.TrimSpace(r.PostForm.Get("slug"))
-		p, message := postFromForm(r, p, rawURL)
-		if message == "" && a.db.SavePost(r.Context(), p, splitTags(r.PostForm.Get("tags"))) != nil {
-			message = "保存失败，请检查 URL 标识是否已被使用"
-		}
+		p, message := a.savePostForm(r, p, rawURL)
 		if message != "" {
 			title := "编辑文章"
 			if p.IsPage {
@@ -508,6 +520,7 @@ func (a *App) edit(w http.ResponseWriter, r *http.Request) {
 			d := a.pageData(r, title)
 			d.Post = p
 			d.FormURL = rawURL
+			d.FormTags = r.PostForm.Get("tags")
 			d.ReturnTo = returnTo
 			d.Flash = message
 			a.render(w, r, "edit.html", d)
@@ -523,6 +536,7 @@ func (a *App) edit(w http.ResponseWriter, r *http.Request) {
 	d := a.pageData(r, title)
 	d.Post = p
 	d.FormURL = p.Slug
+	d.FormTags = strings.Join(tagNames(p.Tags), ",")
 	if p.ExternalURL != "" {
 		d.FormURL = p.ExternalURL
 	}
@@ -569,50 +583,42 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin", http.StatusSeeOther)
 		return
 	}
-	key := r.RemoteAddr
-	if h, _, err := net.SplitHostPort(key); err == nil {
-		key = h
-	}
-	now := time.Now()
-	a.mu.Lock()
-	for address, entry := range a.failures {
-		if !now.Before(entry.until) {
-			delete(a.failures, address)
-		}
-	}
-	f := a.failures[key]
-	limited := f.count >= 5 || (f.count == 0 && len(a.failures) >= 4096)
-	a.mu.Unlock()
 	d := a.pageData(r, "登录 - "+a.cfg.Title)
-	if limited {
-		d.Flash = "登录失败次数过多，请 5 分钟后再试"
-		a.renderStatus(w, "login.html", d, http.StatusTooManyRequests)
-		return
-	}
 	if r.Method == http.MethodPost {
+		key := r.RemoteAddr
+		if host, _, err := net.SplitHostPort(key); err == nil {
+			key = host
+		}
+		finish, retryAfter := a.logins.reserve(key, time.Now())
+		if finish == nil {
+			w.Header().Set("Retry-After", strconv.Itoa(int((retryAfter+time.Second-1)/time.Second)))
+			d.Flash = "登录请求过多，请稍后再试"
+			a.renderStatus(w, "login.html", d, http.StatusTooManyRequests)
+			return
+		}
+		success := false
+		defer func() { finish(success) }()
 		hash, err := a.db.PasswordHash(r.Context())
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			internalError(w, err)
 			return
 		}
 		if err == nil && auth.VerifyPassword(hash, r.PostForm.Get("password")) {
-			a.mu.Lock()
-			delete(a.failures, key)
-			a.mu.Unlock()
-			a.sessions.Set(w, "purecho_auth", a.sessions.PasswordSession(hash), 86400*30)
+			const sessionLifetime = 30 * 24 * time.Hour
+			token := a.sessions.NewToken()
+			if token == "" {
+				internalError(w, errors.New("could not generate an administrator session token"))
+				return
+			}
+			if err := a.db.CreateAdminSession(r.Context(), token, a.sessions.PasswordSession(hash), time.Now().Add(sessionLifetime)); err != nil {
+				internalError(w, err)
+				return
+			}
+			success = true
+			a.sessions.Set(w, "purecho_auth", token, int(sessionLifetime/time.Second))
 			http.Redirect(w, r, "/admin", http.StatusSeeOther)
 			return
 		}
-		a.mu.Lock()
-		f = a.failures[key]
-		if f.count > 0 || len(a.failures) < 4096 {
-			if f.count < 5 {
-				f.count++
-				f.until = time.Now().Add(5 * time.Minute)
-			}
-			a.failures[key] = f
-		}
-		a.mu.Unlock()
 		d.Flash = "密码错误"
 	}
 	a.render(w, r, "login.html", d)
@@ -621,6 +627,12 @@ func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", 405)
 		return
+	}
+	if token := a.sessions.Get(r, "purecho_auth"); token != "" {
+		if err := a.db.DeleteAdminSession(r.Context(), token); err != nil {
+			internalError(w, err)
+			return
+		}
 	}
 	a.sessions.Clear(w, "purecho_auth")
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
@@ -692,6 +704,12 @@ func (a *App) exportClear(w http.ResponseWriter, r *http.Request) {
 		a.renderStatus(w, "admin_export.html", d, http.StatusConflict)
 		return
 	}
+	if errors.Is(e, data.ErrBackupNotRestorable) {
+		d := a.pageData(r, "导出数据")
+		d.Flash = "备份未通过恢复校验，站点内容已保留。请检查旧记录的 URL 标识、外链或备份大小。"
+		a.renderStatus(w, "admin_export.html", d, http.StatusConflict)
+		return
+	}
 	if e != nil {
 		internalError(w, e)
 		return
@@ -739,12 +757,10 @@ func (a *App) importBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	d := a.pageData(r, "导入数据")
 	d.Flash = "导入失败，请检查 JSON 备份格式"
-	var invalid *data.InvalidSlugError
-	if errors.As(e, &invalid) {
-		d.Flash = invalid.Error()
-	} else {
-		log.Printf("import backup: %v", e)
+	if errors.Is(e, data.ErrBackupNotRestorable) {
+		d.Flash = "备份包含重复的 URL 标识或无效的外链地址"
 	}
+	log.Printf("import backup: %v", e)
 	a.render(w, r, "admin_import.html", d)
 }
 func (a *App) apiTags(w http.ResponseWriter, r *http.Request) {
@@ -756,27 +772,11 @@ func (a *App) apiTags(w http.ResponseWriter, r *http.Request) {
 		internalError(w, e)
 		return
 	}
-	names := []string{}
-	for _, t := range tags {
-		names = append(names, t.Name)
-	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if err := json.NewEncoder(w).Encode(struct {
 		Tags []string `json:"tags"`
-	}{Tags: names}); err != nil {
+	}{Tags: tagNames(tags)}); err != nil {
 		log.Printf("encode tags response: %v", err)
-	}
-}
-
-func paginate(d *model.PageData, per, page int) {
-	total := len(d.Posts)
-	if len(d.SearchResults) > 0 {
-		total = len(d.SearchResults)
-	}
-	start, end := setPagination(d, total, per, page)
-	d.Posts = d.Posts[start:end]
-	if len(d.SearchResults) > 0 {
-		d.SearchResults = d.SearchResults[start:end]
 	}
 }
 
@@ -800,24 +800,24 @@ func positiveInt(s string, fallback int) int {
 	}
 	return n
 }
-func splitTags(s string) []string {
-	if strings.TrimSpace(s) == "" {
-		return nil
+func visibleTags(tags []model.Tag) []model.Tag {
+	return slices.DeleteFunc(tags, func(tag model.Tag) bool { return !store.ValidTagName(tag.Name) })
+}
+
+func tagNames(tags []model.Tag) []string {
+	names := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		if store.ValidTagName(tag.Name) {
+			names = append(names, tag.Name)
+		}
 	}
-	parts := strings.Split(s, ",")
-	for i := range parts {
-		parts[i] = strings.TrimSpace(parts[i])
-	}
-	return parts
+	return names
 }
 func (a *App) feed(w http.ResponseWriter, r *http.Request) {
-	posts, e := a.db.ListPosts(r.Context(), false, "created")
+	posts, e := a.db.RecentArticles(r.Context(), 10)
 	if e != nil {
 		internalError(w, e)
 		return
-	}
-	if len(posts) > 10 {
-		posts = posts[:10]
 	}
 	w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
 	fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>`+xmlEscape(a.cfg.Title)+`</title><link>`+xmlEscape(a.cfg.SiteURL)+`</link><description>`+xmlEscape(a.cfg.Description)+`</description><language>zh-CN</language>`)
@@ -837,22 +837,14 @@ func (a *App) feed(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, "</channel></rss>")
 }
 func (a *App) sitemap(w http.ResponseWriter, r *http.Request) {
-	posts, e := a.db.ListPosts(r.Context(), false, "updated")
-	if e != nil {
-		internalError(w, e)
-		return
-	}
-	pages, e := a.db.ListPosts(r.Context(), true, "updated")
+	posts, e := a.db.SitemapPosts(r.Context())
 	if e != nil {
 		internalError(w, e)
 		return
 	}
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>`+xmlEscape(a.cfg.SiteURL)+`/</loc></url>`)
-	for _, p := range append(posts, pages...) {
-		if p.ExternalURL != "" {
-			continue
-		}
+	for _, p := range posts {
 		path := "/post/"
 		if p.IsPage {
 			path = "/page/"

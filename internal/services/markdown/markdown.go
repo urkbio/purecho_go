@@ -35,7 +35,7 @@ func Render(source string) string {
 	return policy.Sanitize(b.String())
 }
 func Plain(source string) string {
-	v := tags.ReplaceAllString(policy.Sanitize(Render(source)), " ")
+	v := tags.ReplaceAllString(Render(source), " ")
 	v = html.UnescapeString(v)
 	v = strings.Join(strings.Fields(v), " ")
 	return v

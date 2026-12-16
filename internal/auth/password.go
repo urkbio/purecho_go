@@ -2,11 +2,13 @@ package auth
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"strconv"
 	"strings"
 
+	"golang.org/x/crypto/pbkdf2"
 	"golang.org/x/crypto/scrypt"
 )
 
@@ -72,26 +74,9 @@ func VerifyPassword(encoded, password string) bool {
 		if iterations < 1 || iterations > 2_000_000 {
 			return false
 		}
-		actual = pbkdf2SHA256([]byte(password), []byte(parts[1]), iterations, len(want))
+		actual = pbkdf2.Key([]byte(password), []byte(parts[1]), iterations, len(want), sha256.New)
 	} else {
 		return false
 	}
 	return err == nil && subtle.ConstantTimeCompare(actual, want) == 1
 }
-func pbkdf2SHA256(password, salt []byte, iter, length int) []byte {
-	out := make([]byte, 0, length)
-	for block := uint32(1); len(out) < length; block++ {
-		msg := append(append([]byte{}, salt...), byte(block>>24), byte(block>>16), byte(block>>8), byte(block))
-		u := hmacSHA256(password, msg)
-		t := append([]byte{}, u...)
-		for i := 1; i < iter; i++ {
-			u = hmacSHA256(password, u)
-			for j := range t {
-				t[j] ^= u[j]
-			}
-		}
-		out = append(out, t...)
-	}
-	return out[:length]
-}
-func hmacSHA256(key, msg []byte) []byte { return hmacSum(key, msg) }

@@ -15,7 +15,7 @@ type Manager struct {
 	Secure bool
 }
 
-// PasswordSession binds a session to the current password without exposing its hash.
+// PasswordSession derives a binding that invalidates sessions after a password change.
 func (m Manager) PasswordSession(hash string) string {
 	return m.sign("purecho:password-session:" + hash)
 }

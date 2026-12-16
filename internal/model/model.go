@@ -49,6 +49,7 @@ type PageData struct {
 	ViewType                             string
 	ReturnTo                             string
 	FormURL                              string
+	FormTags                             string
 	Flash                                string
 	CSRF                                 string
 	AdminLayout                          bool

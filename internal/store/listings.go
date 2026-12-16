@@ -8,15 +8,32 @@ import (
 	"purecho-go/internal/model"
 )
 
-func CountArticles(ctx context.Context, db Reader) (int, error) {
+// PostsForBackup includes legacy rows without an is_page value as articles.
+func PostsForBackup(ctx context.Context, db Reader) ([]model.Post, error) {
+	posts, err := readPosts(ctx, db, `SELECT id,title,content,plain_text,created_at,updated_at,is_page,slug,external_url
+		FROM post ORDER BY COALESCE(is_page,0),created_at DESC,id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	return posts, PopulateTags(ctx, db, posts)
+}
+
+func CountPosts(ctx context.Context, db Reader, pages bool) (int, error) {
 	var count int
-	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM post WHERE is_page=0`).Scan(&count)
+	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM post WHERE COALESCE(is_page,0)=?`, pages).Scan(&count)
 	return count, err
 }
 
-func ArticlePage(ctx context.Context, db Reader, limit, offset int) ([]model.Post, error) {
+func postOrder(byUpdated bool) string {
+	if byUpdated {
+		return "updated_at DESC,id ASC"
+	}
+	return "created_at DESC,id ASC"
+}
+
+func PostsPage(ctx context.Context, db Reader, pages, byUpdated bool, limit, offset int) ([]model.Post, error) {
 	posts, err := readPosts(ctx, db, `SELECT id,title,'','',created_at,updated_at,is_page,slug,external_url
-		FROM post WHERE is_page=0 ORDER BY created_at DESC,id ASC LIMIT ? OFFSET ?`, limit, offset)
+		FROM post WHERE COALESCE(is_page,0)=? ORDER BY `+postOrder(byUpdated)+` LIMIT ? OFFSET ?`, pages, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -24,11 +41,7 @@ func ArticlePage(ctx context.Context, db Reader, limit, offset int) ([]model.Pos
 }
 
 func VisitArticlesForSearch(ctx context.Context, db Reader, byUpdated bool, visit func(model.Post)) error {
-	order := "created_at"
-	if byUpdated {
-		order = "updated_at"
-	}
-	rows, err := db.QueryContext(ctx, `SELECT id,title,plain_text FROM post WHERE is_page=0 ORDER BY `+order+` DESC,id ASC`)
+	rows, err := db.QueryContext(ctx, `SELECT id,title,plain_text FROM post WHERE COALESCE(is_page,0)=0 ORDER BY `+postOrder(byUpdated))
 	if err != nil {
 		return err
 	}
@@ -55,7 +68,7 @@ func ArticlesByID(ctx context.Context, db Reader, ids []int64) ([]model.Post, er
 		positions[id] = i
 	}
 	posts, err := readPosts(ctx, db, `SELECT id,title,'',plain_text,created_at,updated_at,is_page,slug,external_url
-		FROM post WHERE is_page=0 AND id IN (`+placeholders(len(ids))+`)`, args...)
+		FROM post WHERE COALESCE(is_page,0)=0 AND id IN (`+placeholders(len(ids))+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -70,6 +83,20 @@ func ArticlesByID(ctx context.Context, db Reader, ids []int64) ([]model.Post, er
 		ordered[positions[post.ID]] = post
 	}
 	return ordered, nil
+}
+
+func (s *Store) RecentArticles(ctx context.Context, limit int) ([]model.Post, error) {
+	posts, err := readPosts(ctx, s.DB, `SELECT id,title,content,'',created_at,updated_at,is_page,slug,external_url
+		FROM post WHERE COALESCE(is_page,0)=0 ORDER BY created_at DESC,id ASC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	return posts, PopulateTags(ctx, s.DB, posts)
+}
+
+func (s *Store) SitemapPosts(ctx context.Context) ([]model.Post, error) {
+	return readPosts(ctx, s.DB, `SELECT id,'','','',created_at,updated_at,is_page,slug,external_url
+		FROM post WHERE external_url='' ORDER BY COALESCE(is_page,0),updated_at DESC,id ASC`)
 }
 
 func (s *Store) NavigationPages(ctx context.Context) ([]model.Post, error) {

@@ -22,7 +22,7 @@ import (
 
 type options struct {
 	command, addr, dataDir, templateDir, staticDir string
-	resetPassword, internalRun                     bool
+	resetPassword                                  bool
 	baseDir                                        string
 }
 
@@ -70,7 +70,6 @@ func parseOptions(args []string) (options, error) {
 	fs.StringVar(&opts.templateDir, "templates", opts.templateDir, "Go HTML template directory")
 	fs.StringVar(&opts.staticDir, "static", opts.staticDir, "static asset directory")
 	fs.BoolVar(&opts.resetPassword, "reset-admin-password", false, "reset the administrator password interactively")
-	fs.BoolVar(&opts.internalRun, "internal-run", false, flagNoOpDescription)
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
@@ -79,8 +78,6 @@ func parseOptions(args []string) (options, error) {
 	}
 	return opts, nil
 }
-
-const flagNoOpDescription = "internal process manager option"
 
 func resolvePaths(opts *options) error {
 	exe, err := os.Executable()
@@ -119,13 +116,11 @@ func runServer(opts options) error {
 	if err := os.MkdirAll(filepath.Join(opts.dataDir, "backups"), 0755); err != nil {
 		return err
 	}
-	if opts.internalRun {
-		lock, err := acquireManagedLock(opts.dataDir)
-		if err != nil {
-			return err
-		}
-		defer lock.Close()
+	lock, err := acquireManagedLock(opts.dataDir)
+	if err != nil {
+		return err
 	}
+	defer lock.Close()
 	db, err := store.Open(filepath.Join(opts.dataDir, "blog.db"))
 	if err != nil {
 		return err
@@ -140,9 +135,6 @@ func runServer(opts options) error {
 			control.removeState()
 		}
 	}()
-	if err := db.EnsureAdmin(); err != nil {
-		return err
-	}
 	cfg, err := config.Load(opts.baseDir, opts.dataDir)
 	if err != nil {
 		return err
@@ -174,11 +166,9 @@ func runServer(opts options) error {
 	defer cancel()
 	ctx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-	if opts.internalRun {
-		control, err = startManagedControl(opts.dataDir, cancel)
-		if err != nil {
-			return err
-		}
+	control, err = startManagedControl(opts.dataDir, cancel)
+	if err != nil {
+		return err
 	}
 	log.Printf("Purecho Go listening on http://%s", opts.addr)
 	serveErr := make(chan error, 1)
@@ -207,14 +197,16 @@ func runPasswordReset(dataDir string) error {
 	if err := os.MkdirAll(filepath.Join(dataDir, "backups"), 0755); err != nil {
 		return err
 	}
+	lock, err := acquireManagedLock(dataDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	db, err := store.Open(filepath.Join(dataDir, "blog.db"))
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	if err := db.EnsureAdmin(); err != nil {
-		return err
-	}
 	if err := resetPassword(db); err != nil {
 		return err
 	}

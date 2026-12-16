@@ -22,14 +22,16 @@ import (
 )
 
 const managedStateFile = "purecho.pid"
+const managedLockFile = "purecho.lock"
 const serverShutdownTimeout = 20 * time.Second
 const managedStopTimeout = serverShutdownTimeout + 10*time.Second
+const managedStartupTimeout = 2 * time.Minute
 
 var errInvalidManagedState = errors.New("invalid process metadata")
 var errManagedLockHeld = errors.New("Purecho Go data directory is in use")
 
 func acquireManagedLock(dataDir string) (*os.File, error) {
-	file, err := os.OpenFile(filepath.Join(dataDir, "purecho.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	file, err := os.OpenFile(filepath.Join(dataDir, managedLockFile), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -197,8 +199,7 @@ func showManagedStatus(opts options) error {
 			return recoverInvalidManagedState(opts.dataDir)
 		}
 		if errors.Is(err, os.ErrNotExist) || isConnectionError(err) {
-			fmt.Println("Purecho Go is not running")
-			return nil
+			return reportMissingProcess(opts.dataDir)
 		}
 		return err
 	}
@@ -214,8 +215,7 @@ func showManagedStatus(opts options) error {
 func stopManaged(opts options) error {
 	target, err := readManagedState(managedStatePath(opts.dataDir))
 	if errors.Is(err, os.ErrNotExist) {
-		fmt.Println("Purecho Go is not running")
-		return nil
+		return reportMissingProcess(opts.dataDir)
 	}
 	if errors.Is(err, errInvalidManagedState) {
 		return recoverInvalidManagedState(opts.dataDir)
@@ -226,8 +226,7 @@ func stopManaged(opts options) error {
 	response, err := requestManagedState(target, "/stop", http.MethodPost)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || isConnectionError(err) {
-			fmt.Println("Purecho Go is not running")
-			return nil
+			return reportMissingProcess(opts.dataDir)
 		}
 		return err
 	}
@@ -245,6 +244,23 @@ func stopManaged(opts options) error {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("shutdown is taking longer than expected; check %s", filepath.Join(opts.dataDir, "purecho.log"))
+}
+
+func reportMissingProcess(dataDir string) error {
+	if _, err := os.Stat(filepath.Join(dataDir, managedLockFile)); err == nil {
+		lock, err := acquireManagedLock(dataDir)
+		if errors.Is(err, errManagedLockHeld) {
+			return fmt.Errorf("Purecho Go data directory is in use, but the control endpoint is not ready")
+		}
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	fmt.Println("Purecho Go is not running")
+	return nil
 }
 
 func recoverInvalidManagedState(dataDir string) error {
@@ -306,7 +322,7 @@ func startManaged(opts options) error {
 		logFile.Close()
 		return err
 	}
-	args := []string{"-internal-run", "-addr", opts.addr, "-data", opts.dataDir, "-templates", opts.templateDir, "-static", opts.staticDir}
+	args := []string{"-addr", opts.addr, "-data", opts.dataDir, "-templates", opts.templateDir, "-static", opts.staticDir}
 	cmd := exec.Command(exe, args...)
 	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = opts.baseDir, devNull, logFile, logFile
 	configureBackgroundProcess(cmd)
@@ -320,7 +336,7 @@ func startManaged(opts options) error {
 	go func() { exited <- cmd.Wait() }()
 	_ = devNull.Close()
 	_ = logFile.Close()
-	deadline := time.Now().Add(12 * time.Second)
+	deadline := time.Now().Add(managedStartupTimeout)
 	for time.Now().Before(deadline) {
 		state, err := readManagedState(managedStatePath(opts.dataDir))
 		if err == nil && state.PID == pid {
@@ -340,7 +356,12 @@ func startManaged(opts options) error {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	return fmt.Errorf("Purecho Go did not start; check %s", filepath.Join(opts.dataDir, "purecho.log"))
+	// Do not report a failed start while leaving that new child running.
+	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("startup timed out and the child could not be stopped: %w", err)
+	}
+	<-exited
+	return fmt.Errorf("Purecho Go did not become ready within %s; check %s", managedStartupTimeout, filepath.Join(opts.dataDir, "purecho.log"))
 }
 
 func isConnectionError(err error) bool {

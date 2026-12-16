@@ -2,13 +2,14 @@ package data
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"reflect"
-	"strings"
+	"slices"
 	"time"
 
 	"purecho-go/internal/services/markdown"
@@ -35,9 +36,11 @@ type BackupTag struct {
 	Name string `json:"name"`
 }
 
+const MaxBackupBytes = 128 << 20
+
 func Load(r io.Reader) (Backup, error) {
 	var b Backup
-	limited := &io.LimitedReader{R: r, N: (128 << 20) + 1}
+	limited := &io.LimitedReader{R: r, N: MaxBackupBytes + 1}
 	dec := json.NewDecoder(limited)
 	if err := dec.Decode(&b); err != nil {
 		return b, err
@@ -76,15 +79,10 @@ func readSnapshot(ctx context.Context, s *store.Store) (Backup, error) {
 }
 
 func loadSnapshot(ctx context.Context, db store.Reader) (Backup, error) {
-	posts, e := store.ListPosts(ctx, db, false, "created")
+	posts, e := store.PostsForBackup(ctx, db)
 	if e != nil {
 		return Backup{}, e
 	}
-	pages, e := store.ListPosts(ctx, db, true, "created")
-	if e != nil {
-		return Backup{}, e
-	}
-	posts = append(posts, pages...)
 	tags, e := store.Tags(ctx, db)
 	if e != nil {
 		return Backup{}, e
@@ -130,20 +128,58 @@ func writeSnapshot(dir string, b Backup) (string, error) {
 	return f.Name(), nil
 }
 
-type InvalidSlugError struct{ Entry int }
+var ErrBackupNotRestorable = errors.New("backup cannot be restored")
 
-func (e *InvalidSlugError) Error() string {
-	return fmt.Sprintf("备份中第 %d 条内容的 URL 标识无效，未导入任何记录", e.Entry)
+func prepareBackupForImport(b Backup) (Backup, error) {
+	seen := make(map[string]struct{}, len(b.Posts))
+	for i, p := range b.Posts {
+		if p.ExternalURL != "" && (!p.IsPage || !store.ValidExternalURL(p.ExternalURL)) {
+			return Backup{}, fmt.Errorf("备份中第 %d 条内容的外链地址无效", i+1)
+		}
+		if !store.ValidSlug(p.Slug) {
+			continue
+		}
+		if _, duplicate := seen[p.Slug]; duplicate {
+			return Backup{}, fmt.Errorf("备份中第 %d 条内容的 URL 标识重复", i+1)
+		}
+		seen[p.Slug] = struct{}{}
+	}
+	b.Posts = slices.Clone(b.Posts)
+	for i := range b.Posts {
+		p := &b.Posts[i]
+		if store.ValidSlug(p.Slug) {
+			continue
+		}
+		// Using the original record keeps retries stable without changing the backup file.
+		raw, err := json.Marshal(p)
+		if err != nil {
+			return Backup{}, err
+		}
+		digest := sha256.Sum256(raw)
+		base := fmt.Sprintf("import-%x", digest[:16])
+		p.Slug = base
+		for suffix := 2; ; suffix++ {
+			if _, used := seen[p.Slug]; !used {
+				break
+			}
+			p.Slug = fmt.Sprintf("%s-%d", base, suffix)
+		}
+		seen[p.Slug] = struct{}{}
+	}
+	return b, nil
 }
 
 func Import(ctx context.Context, s *store.Store, b Backup) (int, error) {
+	b, err := prepareBackupForImport(b)
+	if err != nil {
+		return 0, errors.Join(ErrBackupNotRestorable, err)
+	}
+	plainText := make([]string, len(b.Posts))
 	for i, p := range b.Posts {
-		if !store.ValidSlug(p.Slug) {
-			return 0, &InvalidSlugError{Entry: i + 1}
+		if err := ctx.Err(); err != nil {
+			return 0, err
 		}
-		if p.ExternalURL != "" && (!p.IsPage || !store.ValidExternalURL(p.ExternalURL)) {
-			return 0, fmt.Errorf("备份中第 %d 条内容的外链地址无效", i+1)
-		}
+		plainText[i] = markdown.Plain(p.Content)
 	}
 	tx, e := s.DB.BeginTx(ctx, nil)
 	if e != nil {
@@ -153,17 +189,15 @@ func Import(ctx context.Context, s *store.Store, b Backup) (int, error) {
 	importedAt := time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05.999999")
 	count := 0
 	for _, td := range b.Tags {
-		if strings.TrimSpace(td.Name) == "" {
-			continue
-		}
-		res, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tag(name) VALUES(?)`, td.Name)
+		_, created, e := store.EnsureTag(ctx, tx, td.Name)
 		if e != nil {
 			return 0, e
 		}
-		n, _ := res.RowsAffected()
-		count += int(n)
+		if created {
+			count++
+		}
 	}
-	for _, p := range b.Posts {
+	for i, p := range b.Posts {
 		var found int
 		e = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM post WHERE slug=?`, p.Slug).Scan(&found)
 		if e != nil {
@@ -183,25 +217,12 @@ func Import(ctx context.Context, s *store.Store, b Backup) (int, error) {
 		if updated == "" {
 			updated = created
 		}
-		plain := markdown.Plain(p.Content)
-		if _, e = tx.ExecContext(ctx, `INSERT INTO post(title,content,plain_text,created_at,updated_at,is_page,slug,external_url) VALUES(?,?,?,?,?,?,?,?)`, p.Title, p.Content, plain, created, updated, p.IsPage, p.Slug, p.ExternalURL); e != nil {
-			return 0, e
-		}
 		var postID int64
-		if e = tx.QueryRowContext(ctx, `SELECT id FROM post WHERE slug=?`, p.Slug).Scan(&postID); e != nil {
+		if e = tx.QueryRowContext(ctx, `INSERT INTO post(title,content,plain_text,created_at,updated_at,is_page,slug,external_url) VALUES(?,?,?,?,?,?,?,?) RETURNING id`, p.Title, p.Content, plainText[i], created, updated, p.IsPage, p.Slug, p.ExternalURL).Scan(&postID); e != nil {
 			return 0, e
 		}
-		for _, name := range p.Tags {
-			if _, e = tx.ExecContext(ctx, `INSERT OR IGNORE INTO tag(name) VALUES(?)`, name); e != nil {
-				return 0, e
-			}
-			var tagID int64
-			if e = tx.QueryRowContext(ctx, `SELECT id FROM tag WHERE name=?`, name).Scan(&tagID); e != nil {
-				return 0, e
-			}
-			if _, e = tx.ExecContext(ctx, `INSERT OR IGNORE INTO post_tags(post_id,tag_id) VALUES(?,?)`, postID, tagID); e != nil {
-				return 0, e
-			}
+		if e = store.AttachPostTags(ctx, tx, postID, p.IsPage, p.Tags); e != nil {
+			return 0, e
 		}
 		count++
 	}
@@ -215,6 +236,9 @@ func ExportAndClear(ctx context.Context, s *store.Store, dir string) (string, in
 	if e != nil {
 		return "", 0, 0, e
 	}
+	if _, e := prepareBackupForImport(backup); e != nil {
+		return "", 0, 0, errors.Join(ErrBackupNotRestorable, e)
+	}
 	path, e := writeSnapshot(dir, backup)
 	if e != nil {
 		return "", 0, 0, e
@@ -226,7 +250,7 @@ func ExportAndClear(ctx context.Context, s *store.Store, dir string) (string, in
 	written, e := Load(f)
 	closeErr := f.Close()
 	if e != nil {
-		return "", 0, 0, e
+		return "", 0, 0, errors.Join(ErrBackupNotRestorable, e)
 	}
 	if closeErr != nil {
 		return "", 0, 0, closeErr

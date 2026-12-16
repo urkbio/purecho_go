@@ -9,6 +9,7 @@ import (
 
 func (s *Store) rebuildLegacySearchText(ctx context.Context) error {
 	const migration = "go_plain_text_v1"
+	const nullPageMigration = "go_plain_text_null_pages"
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -17,16 +18,22 @@ func (s *Store) rebuildLegacySearchText(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS purecho_migration (name TEXT PRIMARY KEY)`); err != nil {
 		return err
 	}
-	var applied bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM purecho_migration WHERE name=?)`, migration).Scan(&applied); err != nil {
+	var applied, nullPagesApplied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM purecho_migration WHERE name=?),
+		EXISTS(SELECT 1 FROM purecho_migration WHERE name=?)`, migration, nullPageMigration).Scan(&applied, &nullPagesApplied); err != nil {
 		return err
 	}
-	if applied {
+	if nullPagesApplied {
 		return nil
 	}
 
 	const batchSize = 64
-	query := `SELECT id,content FROM post WHERE is_page=0 ORDER BY id LIMIT ?`
+	filter := "COALESCE(is_page,0)=0"
+	if applied {
+		filter = "is_page IS NULL"
+	}
+	baseQuery := `SELECT id,content FROM post WHERE ` + filter
+	query := baseQuery + ` ORDER BY id LIMIT ?`
 	args := []any{batchSize}
 	for {
 		lastID, count, err := rebuildSearchBatch(ctx, tx, query, args...)
@@ -36,10 +43,10 @@ func (s *Store) rebuildLegacySearchText(ctx context.Context) error {
 		if count < batchSize {
 			break
 		}
-		query = `SELECT id,content FROM post WHERE is_page=0 AND id>? ORDER BY id LIMIT ?`
+		query = baseQuery + ` AND id>? ORDER BY id LIMIT ?`
 		args = []any{lastID, batchSize}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO purecho_migration(name) VALUES(?)`, migration); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO purecho_migration(name) VALUES(?),(?)`, migration, nullPageMigration); err != nil {
 		return err
 	}
 	return tx.Commit()

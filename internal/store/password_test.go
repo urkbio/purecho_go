@@ -8,9 +8,6 @@ func TestSetPasswordReplacesExistingAdminPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.EnsureAdmin(); err != nil {
-		t.Fatal(err)
-	}
 	if err := db.SetPassword("old-password"); err != nil {
 		t.Fatal(err)
 	}

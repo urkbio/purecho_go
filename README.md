@@ -44,7 +44,7 @@ To reuse an existing Purecho SQLite database, stop the Python app and place a co
 
 This builds `dist/windows-amd64/` and `dist/linux-amd64/`. Each folder contains its executable, `.env.example`, `templates/`, `static/`, and an empty `data/` directory. Use `.\build-linux.ps1 -Arch arm64` to produce `dist/linux-arm64/` alongside the Windows package.
 
-Copy the appropriate platform folder to the destination, enter it, and copy `.env.example` to `.env` before configuring the site. On Linux, give the executable permission to run with `chmod +x purecho-go-linux-amd64` (use the matching filename for ARM64). Copy your existing `data/` directory if you want to retain the database and session key. The build script stops if a package's `data/` already contains files.
+Copy the appropriate platform folder to the destination, enter it, and copy `.env.example` to `.env` before configuring the site. On Linux, give the executable permission to run with `chmod +x purecho-go-linux-amd64` (use the matching filename for ARM64). Copy your existing `data/` directory if you want to retain the database and session key. A package with an existing `.env` or nonempty `data/` is preserved. Use `.\build-linux.ps1 -OutputDir .\dist\release` to build into a separate directory.
 
 ## Paths retained
 
@@ -53,7 +53,7 @@ Copy the appropriate platform folder to the destination, enter it, and copy `.en
 - `/feed.xml` and `/sitemap.xml`
 - `/login`, `/logout`, `/change-password`, `/admin/...`, `/edit/<id>`, and `/delete/<id>`
 
-SQLite and backups live under `data/`. Backup files use the same `version`, `exported_at`, `posts`, and `tags` structure as Purecho. Existing Purecho JSON exports can be imported from the admin page.
+SQLite and backups live under `data/`. Backup files use the same `version`, `exported_at`, `posts`, and `tags` structure as Purecho. Existing Purecho JSON exports can be imported from the admin page. Slugs use ASCII letters, digits, underscores, or hyphens. Imports preserve compatible slugs and assign an `import-…` slug to entries with incompatible ones.
 
 ## Code layout
 

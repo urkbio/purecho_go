@@ -39,11 +39,11 @@ func TestIndexPagesAndSearchAcrossAllArticles(t *testing.T) {
 		case 2:
 			p.Title, p.Content = "Ärger title only", "Other text"
 		}
-		if err := db.SavePost(t.Context(), p, []string{fmt.Sprintf("tag-%02d", i)}); err != nil {
+		if err := db.SavePost(t.Context(), &p, []string{fmt.Sprintf("tag-%02d", i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := db.SavePost(t.Context(), model.Post{Title: "Ärger standalone", Content: "Ärger body", Slug: "standalone", IsPage: true}, nil); err != nil {
+	if err := db.SavePost(t.Context(), &model.Post{Title: "Ärger standalone", Content: "Ärger body", Slug: "standalone", IsPage: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	cfg := config.Config{Title: "Purecho", Secret: "index test secret"}
@@ -91,10 +91,10 @@ func TestPublicRoutesAndAdminProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.SavePost(t.Context(), model.Post{Title: "Hello Go", Content: "**markdown**", Slug: "hello-go"}, []string{"go"}); err != nil {
+	if err := db.SavePost(t.Context(), &model.Post{Title: "Hello Go", Content: "**markdown**", Slug: "hello-go"}, []string{"go"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SavePost(t.Context(), model.Post{Title: "Markdown page", Content: "**Page content**", Slug: "about", IsPage: true}, []string{"go"}); err != nil {
+	if err := db.SavePost(t.Context(), &model.Post{Title: "Markdown page", Content: "**Page content**", Slug: "about", IsPage: true}, []string{"go"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.DB.Exec(`UPDATE post SET updated_at=NULL WHERE slug='about'`); err != nil {
@@ -113,7 +113,7 @@ func TestPublicRoutesAndAdminProtection(t *testing.T) {
 	for _, tc := range []struct {
 		path, want string
 		code       int
-	}{{"/", "Hello Go", 200}, {"/post/hello-go", "<strong>markdown</strong>", 200}, {"/page/about", "<strong>Page content</strong>", 200}, {"/tag/go", "Hello Go", 200}, {"/feed.xml", "<rss version=", 200}, {"/sitemap.xml", "<urlset", 200}, {"/admin/posts", "/login", 303}} {
+	}{{"/", "Hello Go", 200}, {"/post/hello-go", "<strong>markdown</strong>", 200}, {"/page/about", "<strong>Page content</strong>", 200}, {"/post/about", "/page/about", 301}, {"/tag/go", "Hello Go", 200}, {"/feed.xml", "<rss version=", 200}, {"/sitemap.xml", "<urlset", 200}, {"/admin/posts", "/login", 303}} {
 		r := httptest.NewRequest("GET", tc.path, nil)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
@@ -239,6 +239,17 @@ func TestAdminLoginAndWriteWithCSRF(t *testing.T) {
 	if written.Code != http.StatusSeeOther {
 		t.Fatalf("write status=%d body=%s", written.Code, written.Body.String())
 	}
+	form.Set("tags", "unsaved-tag")
+	retry := post("/admin/write", form, csrf, session)
+	if retry.Code != http.StatusOK || !strings.Contains(retry.Body.String(), `value="unsaved-tag"`) {
+		t.Fatal("duplicate slug error did not preserve the submitted tags")
+	}
+	form.Set("slug", "invalid-tag-example")
+	form.Set("tags", ".")
+	invalidTag := post("/admin/write", form, csrf, session)
+	if invalidTag.Code != http.StatusOK || !strings.Contains(invalidTag.Body.String(), "标签不能使用单个点或两个点") {
+		t.Fatal("dot tag was accepted")
+	}
 	page := httptest.NewRecorder()
 	h.ServeHTTP(page, httptest.NewRequest("GET", "/post/created-through-admin", nil))
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Created through admin") {
@@ -283,7 +294,7 @@ func TestAdminLoginAndWriteWithCSRF(t *testing.T) {
 		t.Fatalf("edited slug was not saved: %v", err)
 	}
 	pagePost := model.Post{Title: "About page", Content: "about", Slug: "about-page", IsPage: true}
-	if err := db.SavePost(t.Context(), pagePost, nil); err != nil {
+	if err := db.SavePost(t.Context(), &pagePost, nil); err != nil {
 		t.Fatal(err)
 	}
 	pagePost, err = db.GetPost(t.Context(), "about-page", true)
@@ -353,7 +364,7 @@ func TestAdminLoginAndWriteWithCSRF(t *testing.T) {
 			request.AddCookie(session)
 		}
 		if tc.oversized {
-			request.ContentLength = (128 << 20) + 1
+			request.ContentLength = 130 << 20
 		}
 		response := httptest.NewRecorder()
 		h.ServeHTTP(response, request)
@@ -463,5 +474,41 @@ func TestAdminLoginAndWriteWithCSRF(t *testing.T) {
 	h.ServeHTTP(denied, oldSession)
 	if denied.Code != http.StatusSeeOther || denied.Header().Get("Location") != "/login" {
 		t.Fatal("old session still worked after password change")
+	}
+
+	loginSession := func() *http.Cookie {
+		result := post("/login", url.Values{"csrf_token": {token[1]}, "password": {"new-password"}}, csrf)
+		for _, cookie := range result.Result().Cookies() {
+			if cookie.Name == "purecho_auth" && cookie.Value != "" {
+				return cookie
+			}
+		}
+		t.Fatalf("login did not issue a session: %d", result.Code)
+		return nil
+	}
+	loggedOut := loginSession()
+	unexpired := loginSession()
+	if loggedOut.Value == unexpired.Value {
+		t.Fatal("different logins reused the same session")
+	}
+	if response := post("/logout", url.Values{"csrf_token": {token[1]}}, csrf, loggedOut); response.Code != http.StatusSeeOther {
+		t.Fatalf("logout status: %d", response.Code)
+	}
+	adminResponse := func(cookie *http.Cookie) int {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/admin/posts", nil)
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	if adminResponse(loggedOut) != http.StatusSeeOther || adminResponse(unexpired) != http.StatusOK {
+		t.Fatal("logout did not revoke only the intended session")
+	}
+	if _, err := db.DB.ExecContext(t.Context(), `UPDATE admin_session SET expires_at=0`); err != nil {
+		t.Fatal(err)
+	}
+	if adminResponse(unexpired) != http.StatusSeeOther {
+		t.Fatal("server accepted an expired session cookie")
 	}
 }
