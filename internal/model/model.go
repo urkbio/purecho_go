@@ -51,6 +51,5 @@ type PageData struct {
 	FormURL                              string
 	Flash                                string
 	CSRF                                 string
-	IsAdmin                              bool
 	AdminLayout                          bool
 }

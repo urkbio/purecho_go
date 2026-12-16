@@ -8,9 +8,75 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"purecho-go/internal/model"
 	"purecho-go/internal/store"
 )
+
+func TestMissingBackupTimeUsesOtherDateOrImportTime(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "blog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	backup := Backup{Posts: []BackupPost{
+		{Slug: "missing"},
+		{Slug: "invalid", CreatedAt: "bad", UpdatedAt: "0001-01-01T00:00:00"},
+		{Slug: "one-date", CreatedAt: "2025-01-02T03:04:05"},
+	}}
+	siteZone := time.FixedZone("CST", 8*3600)
+	before := time.Now().In(siteZone).Add(-time.Second)
+	if _, err := Import(t.Context(), s, backup); err != nil {
+		t.Fatal(err)
+	}
+	for _, slug := range []string{"missing", "invalid", "one-date"} {
+		post, err := s.GetPost(t.Context(), slug, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !post.CreatedAt.Equal(post.UpdatedAt) {
+			t.Fatalf("%s timestamps differ: %+v", slug, post)
+		}
+		if slug == "one-date" {
+			if got := post.CreatedAt.Format("2006-01-02T15:04:05"); got != "2025-01-02T03:04:05" {
+				t.Fatalf("valid backup date changed: %s", got)
+			}
+		} else {
+			// SQLite DATETIME values are stored as the site's wall-clock time.
+			layout := "2006-01-02 15:04:05.999999"
+			stored, err := time.ParseInLocation(layout, post.CreatedAt.Format(layout), siteZone)
+			if err != nil || stored.Before(before) || stored.After(time.Now()) {
+				t.Fatalf("%s date is outside the import window: %s", slug, post.CreatedAt)
+			}
+		}
+	}
+}
+
+func TestClearSnapshotKeepsConcurrentChanges(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "blog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := t.Context()
+	if err := s.SavePost(ctx, model.Post{Title: "Original", Slug: "original"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := readSnapshot(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SavePost(ctx, model.Post{Title: "Concurrent", Slug: "concurrent"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := clearSnapshot(ctx, s, snapshot); !errors.Is(err, ErrBackupChanged) {
+		t.Fatalf("expected backup conflict, got %v", err)
+	}
+	if count, err := store.CountArticles(ctx, s.DB); err != nil || count != 2 {
+		t.Fatalf("content changed despite backup conflict: count=%d, err=%v", count, err)
+	}
+}
 
 func TestImportExportPurechoBackup(t *testing.T) {
 	dir := t.TempDir()

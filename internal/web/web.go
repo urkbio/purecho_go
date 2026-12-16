@@ -206,7 +206,6 @@ func (a *App) pageData(r *http.Request, title string) model.PageData {
 	d.Config.SiteURL = a.cfg.SiteURL
 	d.Config.FaviconURL = a.cfg.FaviconURL
 	d.CSRF = a.sessions.CSRFToken(r)
-	d.IsAdmin = a.isAdmin(r)
 	d.LocalHead = a.localHead
 	d.Flash = r.URL.Query().Get("message")
 	pages, _ := a.db.NavigationPages(r.Context())
@@ -218,7 +217,8 @@ func (a *App) render(w http.ResponseWriter, r *http.Request, name string, d mode
 }
 func (a *App) renderStatus(w http.ResponseWriter, name string, d model.PageData, status int) {
 	d.TemplateName = name
-	d.AdminLayout = d.IsAdmin && (strings.HasPrefix(name, "admin_") || name == "edit.html")
+	// Admin templates are only rendered by handlers that already checked access.
+	d.AdminLayout = strings.HasPrefix(name, "admin_") || name == "edit.html"
 	var content bytes.Buffer
 	if err := a.templates.ExecuteTemplate(&content, "base.html", d); err != nil {
 		internalError(w, fmt.Errorf("template %s: %w", name, err))
@@ -370,6 +370,10 @@ func (a *App) tags(w http.ResponseWriter, r *http.Request) {
 }
 func (a *App) adminRoot(w http.ResponseWriter, r *http.Request) {
 	if !a.requireAdmin(w, r) {
+		return
+	}
+	if message := r.URL.Query().Get("message"); message != "" {
+		redirectMessage(w, r, "/admin/posts", message)
 		return
 	}
 	http.Redirect(w, r, "/admin/posts", http.StatusSeeOther)
@@ -682,6 +686,12 @@ func (a *App) exportClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path, _, _, e := data.ExportAndClear(r.Context(), a.db, a.backupDir)
+	if errors.Is(e, data.ErrBackupChanged) {
+		d := a.pageData(r, "导出数据")
+		d.Flash = "备份生成期间内容有变化，已保留站点内容。请重新发起导出并清空。"
+		a.renderStatus(w, "admin_export.html", d, http.StatusConflict)
+		return
+	}
 	if e != nil {
 		internalError(w, e)
 		return

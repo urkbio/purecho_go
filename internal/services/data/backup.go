@@ -3,9 +3,11 @@ package data
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -49,27 +51,43 @@ func Load(r io.Reader) (Backup, error) {
 	return b, nil
 }
 func Export(ctx context.Context, s *store.Store, dir string) (string, int, int, error) {
-	tx, err := s.DB.BeginTx(ctx, nil)
+	backup, err := readSnapshot(ctx, s)
 	if err != nil {
 		return "", 0, 0, err
 	}
-	defer tx.Rollback()
-	return exportSnapshot(ctx, tx, dir)
+	path, err := writeSnapshot(dir, backup)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	return path, len(backup.Posts), len(backup.Tags), nil
 }
 
-func exportSnapshot(ctx context.Context, db store.Reader, dir string) (string, int, int, error) {
+func readSnapshot(ctx context.Context, s *store.Store) (Backup, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Backup{}, err
+	}
+	defer tx.Rollback()
+	backup, err := loadSnapshot(ctx, tx)
+	if err != nil {
+		return Backup{}, err
+	}
+	return backup, tx.Commit()
+}
+
+func loadSnapshot(ctx context.Context, db store.Reader) (Backup, error) {
 	posts, e := store.ListPosts(ctx, db, false, "created")
 	if e != nil {
-		return "", 0, 0, e
+		return Backup{}, e
 	}
 	pages, e := store.ListPosts(ctx, db, true, "created")
 	if e != nil {
-		return "", 0, 0, e
+		return Backup{}, e
 	}
 	posts = append(posts, pages...)
 	tags, e := store.Tags(ctx, db)
 	if e != nil {
-		return "", 0, 0, e
+		return Backup{}, e
 	}
 	b := Backup{Version: "1.0", ExportedAt: time.Now().Format("2006-01-02T15:04:05.000000"), Posts: []BackupPost{}, Tags: []BackupTag{}}
 	for _, t := range tags {
@@ -82,12 +100,16 @@ func exportSnapshot(ctx context.Context, db store.Reader, dir string) (string, i
 		}
 		b.Posts = append(b.Posts, BackupPost{Title: p.Title, Content: p.Content, CreatedAt: p.CreatedAt.Format("2006-01-02T15:04:05.000000"), UpdatedAt: p.UpdatedAt.Format("2006-01-02T15:04:05.000000"), IsPage: p.IsPage, Slug: p.Slug, ExternalURL: p.ExternalURL, Tags: names})
 	}
-	if e = os.MkdirAll(dir, 0755); e != nil {
-		return "", 0, 0, e
+	return b, nil
+}
+
+func writeSnapshot(dir string, b Backup) (string, error) {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", err
 	}
 	f, e := os.CreateTemp(dir, "backup_"+time.Now().Format("20060102_150405")+"_*.json")
 	if e != nil {
-		return "", 0, 0, e
+		return "", e
 	}
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
@@ -99,13 +121,13 @@ func exportSnapshot(ctx context.Context, db store.Reader, dir string) (string, i
 	closeErr := f.Close()
 	if e != nil {
 		_ = os.Remove(f.Name())
-		return "", 0, 0, e
+		return "", e
 	}
 	if closeErr != nil {
 		_ = os.Remove(f.Name())
-		return "", 0, 0, closeErr
+		return "", closeErr
 	}
-	return f.Name(), len(posts), len(tags), nil
+	return f.Name(), nil
 }
 
 type InvalidSlugError struct{ Entry int }
@@ -128,6 +150,7 @@ func Import(ctx context.Context, s *store.Store, b Backup) (int, error) {
 		return 0, e
 	}
 	defer tx.Rollback()
+	importedAt := time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05.999999")
 	count := 0
 	for _, td := range b.Tags {
 		if strings.TrimSpace(td.Name) == "" {
@@ -153,6 +176,9 @@ func Import(ctx context.Context, s *store.Store, b Backup) (int, error) {
 		updated := parseBackupTime(p.UpdatedAt)
 		if created == "" {
 			created = updated
+			if created == "" {
+				created = importedAt
+			}
 		}
 		if updated == "" {
 			updated = created
@@ -185,12 +211,11 @@ func Import(ctx context.Context, s *store.Store, b Backup) (int, error) {
 	return count, nil
 }
 func ExportAndClear(ctx context.Context, s *store.Store, dir string) (string, int, int, error) {
-	tx, e := s.DB.BeginTx(ctx, nil)
+	backup, e := readSnapshot(ctx, s)
 	if e != nil {
 		return "", 0, 0, e
 	}
-	defer tx.Rollback()
-	path, pc, tc, e := exportSnapshot(ctx, tx, dir)
+	path, e := writeSnapshot(dir, backup)
 	if e != nil {
 		return "", 0, 0, e
 	}
@@ -198,7 +223,7 @@ func ExportAndClear(ctx context.Context, s *store.Store, dir string) (string, in
 	if e != nil {
 		return "", 0, 0, e
 	}
-	_, e = Load(f)
+	written, e := Load(f)
 	closeErr := f.Close()
 	if e != nil {
 		return "", 0, 0, e
@@ -206,19 +231,48 @@ func ExportAndClear(ctx context.Context, s *store.Store, dir string) (string, in
 	if closeErr != nil {
 		return "", 0, 0, closeErr
 	}
+	if !reflect.DeepEqual(written, backup) {
+		return "", 0, 0, fmt.Errorf("saved backup does not match the database snapshot")
+	}
+	if err := clearSnapshot(ctx, s, backup); err != nil {
+		return "", 0, 0, err
+	}
+	return path, len(backup.Posts), len(backup.Tags), nil
+}
+
+var ErrBackupChanged = errors.New("content changed while the backup was being written")
+
+func clearSnapshot(ctx context.Context, s *store.Store, backup Backup) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	current, err := loadSnapshot(ctx, tx)
+	if err != nil {
+		return err
+	}
+	// Compare and delete in the same transaction so edits after export are kept.
+	if !reflect.DeepEqual(current.Posts, backup.Posts) || !reflect.DeepEqual(current.Tags, backup.Tags) {
+		return ErrBackupChanged
+	}
+	var postCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM post`).Scan(&postCount); err != nil {
+		return err
+	}
+	if postCount != len(current.Posts) {
+		return fmt.Errorf("the backup is missing %d database entries", postCount-len(current.Posts))
+	}
 	for _, q := range []string{`DELETE FROM post_tags`, `DELETE FROM post`, `DELETE FROM tag`} {
-		if _, e = tx.ExecContext(ctx, q); e != nil {
-			return "", 0, 0, e
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
 		}
 	}
-	if e = tx.Commit(); e != nil {
-		return "", 0, 0, e
-	}
-	return path, pc, tc, nil
+	return tx.Commit()
 }
 func parseBackupTime(s string) string {
 	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999", "2006-01-02 15:04:05.999999", "2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
-		if t, e := time.ParseInLocation(layout, s, time.FixedZone("CST", 8*3600)); e == nil {
+		if t, e := time.ParseInLocation(layout, s, time.FixedZone("CST", 8*3600)); e == nil && t.Year() > 1 {
 			return t.Format("2006-01-02 15:04:05.999999")
 		}
 	}

@@ -22,8 +22,11 @@ import (
 )
 
 const managedStateFile = "purecho.pid"
+const serverShutdownTimeout = 20 * time.Second
+const managedStopTimeout = serverShutdownTimeout + 10*time.Second
 
 var errInvalidManagedState = errors.New("invalid process metadata")
+var errManagedLockHeld = errors.New("Purecho Go data directory is in use")
 
 func acquireManagedLock(dataDir string) (*os.File, error) {
 	file, err := os.OpenFile(filepath.Join(dataDir, "purecho.lock"), os.O_CREATE|os.O_RDWR, 0600)
@@ -32,6 +35,9 @@ func acquireManagedLock(dataDir string) (*os.File, error) {
 	}
 	if err := lockProcessFile(file); err != nil {
 		file.Close()
+		if isProcessLockHeld(err) {
+			return nil, errManagedLockHeld
+		}
 		return nil, fmt.Errorf("could not lock Purecho Go data directory: %w", err)
 	}
 	return file, nil
@@ -187,6 +193,9 @@ func requestManagedState(state managedState, endpoint, method string) (*http.Res
 func showManagedStatus(opts options) error {
 	response, err := managedRequest(opts.dataDir, "/status", http.MethodGet)
 	if err != nil {
+		if errors.Is(err, errInvalidManagedState) {
+			return recoverInvalidManagedState(opts.dataDir)
+		}
 		if errors.Is(err, os.ErrNotExist) || isConnectionError(err) {
 			fmt.Println("Purecho Go is not running")
 			return nil
@@ -208,6 +217,9 @@ func stopManaged(opts options) error {
 		fmt.Println("Purecho Go is not running")
 		return nil
 	}
+	if errors.Is(err, errInvalidManagedState) {
+		return recoverInvalidManagedState(opts.dataDir)
+	}
 	if err != nil {
 		return err
 	}
@@ -223,16 +235,45 @@ func stopManaged(opts options) error {
 	if response.StatusCode != http.StatusAccepted {
 		return fmt.Errorf("stop request failed: %s", response.Status)
 	}
-	deadline := time.Now().Add(12 * time.Second)
+	deadline := time.Now().Add(managedStopTimeout)
 	for time.Now().Before(deadline) {
 		current, err := readManagedState(managedStatePath(opts.dataDir))
 		if errors.Is(err, os.ErrNotExist) || (err == nil && current != target) {
-			fmt.Println("Purecho Go stopped cleanly")
+			fmt.Println("Purecho Go stopped")
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("shutdown is taking longer than expected; check %s", filepath.Join(opts.dataDir, "purecho.log"))
+}
+
+func recoverInvalidManagedState(dataDir string) error {
+	// The background process holds this lock until its database is closed.
+	lock, err := acquireManagedLock(dataDir)
+	if errors.Is(err, errManagedLockHeld) {
+		return fmt.Errorf("Purecho Go may still be running: process metadata is invalid and the data directory is locked")
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
+	path := managedStatePath(dataDir)
+	_, err = readManagedState(path)
+	switch {
+	case errors.Is(err, errInvalidManagedState):
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		fmt.Println("Purecho Go is not running; removed invalid process metadata")
+	case errors.Is(err, os.ErrNotExist):
+		fmt.Println("Purecho Go is not running")
+	case err == nil:
+		return fmt.Errorf("process metadata changed; retry the command")
+	default:
+		return err
+	}
+	return nil
 }
 
 func startManaged(opts options) error {

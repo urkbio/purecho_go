@@ -191,8 +191,14 @@ func runServer(opts options) error {
 		}
 	}
 	log.Print("Purecho Go is waiting for active HTTP requests to finish")
-	if err := server.Shutdown(context.Background()); err != nil {
-		return err
+	shutdownCtx, finishShutdown := context.WithTimeout(context.Background(), serverShutdownTimeout)
+	defer finishShutdown()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		log.Printf("HTTP shutdown exceeded %s; closing remaining connections", serverShutdownTimeout)
+		return server.Close()
 	}
 	return nil
 }

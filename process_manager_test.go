@@ -61,3 +61,35 @@ func TestManagedStateFileRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInvalidManagedStateIsRemovedOnlyWhenUnlocked(t *testing.T) {
+	for command, run := range map[string]func(options) error{"status": showManagedStatus, "stop": stopManaged} {
+		t.Run(command, func(t *testing.T) {
+			dir := t.TempDir()
+			path := managedStatePath(dir)
+			if err := os.WriteFile(path, []byte("{broken"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			lock, err := acquireManagedLock(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			if err := run(options{dataDir: dir}); err == nil {
+				t.Fatal("command claimed nothing was running despite the active lock")
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("command modified the active directory's PID file: %v", err)
+			}
+			if err := lock.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(options{dataDir: dir}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("invalid PID file was not removed: %v", err)
+			}
+		})
+	}
+}
