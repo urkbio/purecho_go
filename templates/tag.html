@@ -1,0 +1,16 @@
+{{define "tag.html"}}
+<h1 class="page-title">标签：{{.Tag.Name}}</h1>
+<div class="posts">
+{{range .Posts}}{{if not .IsPage}}
+  <div class="post">
+    <div class="post-header">
+      <h2><a href="/post/{{.Slug}}" class="post-title-link">{{.Title}}</a></h2>
+      <div class="post-meta">
+        {{if .Tags}}<span class="post-tags">{{range .Tags}}<a href="{{tagURL .Name}}" class="tag">{{.Name}}</a>{{end}}</span>{{end}}
+        <span class="post-date">{{date .CreatedAt "2006-01-02"}}</span>
+      </div>
+    </div>
+  </div>
+{{end}}{{end}}
+</div>
+{{end}}

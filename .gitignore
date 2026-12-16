@@ -1,0 +1,7 @@
+/data/
+/dist/
+/purecho-0.4.0/
+/.env
+/templates/_local_head.html
+/purecho-go
+/purecho-go.exe

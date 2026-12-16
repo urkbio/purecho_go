@@ -1,0 +1,11 @@
+{{define "login.html"}}
+<div class="login-container">
+  <h1>登录</h1>
+  {{if .Flash}}<div class="flash-message">{{.Flash}}</div>{{end}}
+  <form method="post" action="/login" class="login-form">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <div class="form-group"><label for="password">密码：</label><input type="password" id="password" name="password" required autofocus></div>
+    <button type="submit">登录</button>
+  </form>
+</div>
+{{end}}

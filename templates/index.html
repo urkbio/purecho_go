@@ -1,0 +1,43 @@
+{{define "index.html"}}
+<form method="get" action="/" class="search-form" role="search">
+  <input type="search" name="q" value="{{.Query}}" placeholder="搜索文章标题或正文" aria-label="搜索文章">
+  <button type="submit">搜索</button>
+  {{if .Query}}<a href="/" class="search-reset">清除</a>{{end}}
+</form>
+{{if .Query}}<p class="search-summary">搜索“{{.Query}}”，共找到 {{.TotalResults}} 篇文章。</p>{{end}}
+<div class="posts">
+{{if .Query}}
+  {{range .SearchResults}}
+  <div class="post">
+    <div class="post-header">
+      <h2><a href="/post/{{.Post.Slug}}" class="post-title-link">{{range .TitleSegments}}{{if .Hit}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</a></h2>
+      <div class="post-meta">
+        {{if .Post.Tags}}<span class="post-tags">{{range .Post.Tags}}<a href="{{tagURL .Name}}" class="tag">{{.Name}}</a>{{end}}</span>{{end}}
+        <span class="post-date">{{date .Post.CreatedAt "2006-01-02"}}</span>
+      </div>
+    </div>
+    {{if .ExcerptSegments}}<p class="search-excerpt">{{range .ExcerptSegments}}{{if .Hit}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</p>{{end}}
+  </div>
+  {{end}}
+{{else}}
+  {{range .Posts}}
+  <div class="post">
+    <div class="post-header">
+      <h2><a href="/post/{{.Slug}}" class="post-title-link">{{.Title}}</a></h2>
+      <div class="post-meta">
+        {{if .Tags}}<span class="post-tags">{{range .Tags}}<a href="{{tagURL .Name}}" class="tag">{{.Name}}</a>{{end}}</span>{{end}}
+        <span class="post-date">{{date .CreatedAt "2006-01-02"}}</span>
+      </div>
+    </div>
+  </div>
+  {{end}}
+{{end}}
+</div>
+{{if gt .PagesCount 1}}
+<div class="pagination nav-pagination">
+  {{if .HasPrev}}<a href="/?page={{.PrevPage}}{{if .Query}}&amp;q={{urlquery .Query}}{{end}}" class="nav-item">&laquo; 上一页</a>{{end}}
+  {{range $page := seq .PagesCount}}{{if eq $page $.Page}}<span class="nav-item pagination-current">{{$page}}</span>{{else}}<a href="/?page={{$page}}{{if $.Query}}&amp;q={{urlquery $.Query}}{{end}}" class="nav-item">{{$page}}</a>{{end}}{{end}}
+  {{if .HasNext}}<a href="/?page={{.NextPage}}{{if .Query}}&amp;q={{urlquery .Query}}{{end}}" class="nav-item">下一页 &raquo;</a>{{end}}
+</div>
+{{end}}
+{{end}}

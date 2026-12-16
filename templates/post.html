@@ -1,0 +1,11 @@
+{{define "post.html"}}
+<h1 class="page-title">{{.Post.Title}}</h1>
+<div class="post-meta">
+    {{if not .Post.CreatedAt.IsZero}}<span class="post-date">发布时间：{{date .Post.CreatedAt "2006-01-02 15:04:05"}}</span>{{end}}
+    {{if and (not .Post.UpdatedAt.IsZero) (ne .Post.UpdatedAt .Post.CreatedAt)}}<span class="post-date">· 最后修改：{{date .Post.UpdatedAt "2006-01-02 15:04:05"}}</span>{{end}}
+</div>
+<div class="post-content">{{html .Content}}</div>
+{{if and (not .Post.IsPage) .Post.Tags}}
+<div class="post-meta"><span class="post-tags">标签：{{range .Post.Tags}}<a href="{{tagURL .Name}}" class="tag">#{{.Name}}</a>{{end}}</span></div>
+{{end}}
+{{end}}

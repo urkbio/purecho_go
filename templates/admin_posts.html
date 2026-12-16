@@ -1,0 +1,37 @@
+{{define "admin_posts.html"}}
+<h2>{{if eq .ViewType "pages"}}已发布的页面{{else}}已发布的文章{{end}}</h2>
+{{if ne .ViewType "pages"}}
+<form method="get" action="/admin/posts" class="search-form" role="search">
+  <input type="search" name="q" value="{{.Query}}" placeholder="搜索文章标题或正文" aria-label="搜索文章">
+  <button type="submit">搜索</button>
+  {{if .Query}}<a href="/admin/posts" class="search-reset">清除</a>{{end}}
+</form>
+{{if .Query}}<p class="search-summary">搜索“{{.Query}}”，共找到 {{.TotalResults}} 篇文章。</p>{{end}}
+{{end}}
+<div class="posts-admin">
+{{if and .Query (ne .ViewType "pages")}}
+  {{range .SearchResults}}
+  <div class="post-item">
+    <h3>{{range .TitleSegments}}{{if .Hit}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</h3>
+    {{if .ExcerptSegments}}<p class="search-excerpt">{{range .ExcerptSegments}}{{if .Hit}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</p>{{end}}
+    {{template "admin-post-details" (dict "Post" .Post "CSRF" $.CSRF "ViewType" "posts")}}
+  </div>
+  {{end}}
+{{else}}
+  {{range .Posts}}<div class="post-item"><h3>{{.Title}}</h3>{{template "admin-post-details" (dict "Post" . "CSRF" $.CSRF "ViewType" $.ViewType)}}</div>{{end}}
+{{end}}
+</div>
+{{if gt .PagesCount 1}}
+<div class="pagination nav-pagination">
+  {{if .HasPrev}}<a href="{{if eq .ViewType "pages"}}/admin/pages{{else}}/admin/posts{{end}}?page={{.PrevPage}}{{if .Query}}&amp;q={{urlquery .Query}}{{end}}" class="nav-item">&laquo; 上一页</a>{{end}}
+  {{range $page := seq .PagesCount}}{{if eq $page $.Page}}<span class="nav-item pagination-current">{{$page}}</span>{{else}}<a href="{{if eq $.ViewType "pages"}}/admin/pages{{else}}/admin/posts{{end}}?page={{$page}}{{if $.Query}}&amp;q={{urlquery $.Query}}{{end}}" class="nav-item">{{$page}}</a>{{end}}{{end}}
+  {{if .HasNext}}<a href="{{if eq .ViewType "pages"}}/admin/pages{{else}}/admin/posts{{end}}?page={{.NextPage}}{{if .Query}}&amp;q={{urlquery .Query}}{{end}}" class="nav-item">下一页 &raquo;</a>{{end}}
+</div>
+{{end}}
+{{end}}
+
+{{define "admin-post-details"}}
+<div class="post-meta-line"><span>发布时间：{{date .Post.CreatedAt "2006-01-02 15:04:05"}}</span><span>最后编辑：{{date .Post.UpdatedAt "2006-01-02 15:04:05"}}</span></div>
+<div class="post-type-tags"><span class="post-type">类型：{{if .Post.IsPage}}独立页面{{else}}文章{{end}}</span>{{if not .Post.IsPage}}<div class="post-tags"><span>标签：</span>{{range .Post.Tags}}<span class="tag">{{.Name}}</span>{{end}}</div>{{end}}</div>
+<div class="actions"><a href="/edit/{{.Post.ID}}?return_to={{if eq .ViewType "pages"}}/admin/pages{{else}}/admin/posts{{end}}" class="button">编辑</a><form method="post" action="/delete/{{.Post.ID}}" onsubmit="return confirm('确定要删除吗？')"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button type="submit" class="link-button">删除</button></form></div>
+{{end}}

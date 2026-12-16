@@ -1,0 +1,36 @@
+{{define "base.html"}}<!doctype html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="shortcut icon" href="{{.Config.FaviconURL}}" type="image/x-icon">
+    <link rel="stylesheet" href="/static/style.css">
+    {{.LocalHead}}
+    {{if eq .TemplateName "index.html"}}<link rel="alternate" type="application/rss+xml" title="RSS Feed" href="/feed.xml">{{end}}
+</head>
+<body>
+{{if eq .TemplateName "login.html"}}
+    {{template "login.html" .}}
+{{else}}
+    {{if not .AdminLayout}}<nav class="navigation">
+      <a href="/" class="nav-item"><img src="{{.Config.FaviconURL}}" alt="" class="nav-favicon">{{.Config.SiteTitle}}</a>
+      <a href="/tags" class="nav-item">标签</a>
+      {{range .Pages}}
+        {{if .ExternalURL}}<a href="{{.ExternalURL}}" class="nav-item" target="_blank" rel="noopener noreferrer">{{.Title}}</a>
+        {{else}}<a href="/page/{{.Slug}}" class="nav-item">{{.Title}}</a>{{end}}
+      {{end}}
+    </nav>{{end}}
+    {{if .AdminLayout}}
+      {{template "admin-layout" .}}
+    {{else if eq .TemplateName "index.html"}}{{template "index.html" .}}
+    {{else if eq .TemplateName "post.html"}}{{template "post.html" .}}
+    {{else if eq .TemplateName "tag.html"}}{{template "tag.html" .}}
+    {{else if eq .TemplateName "tags.html"}}{{template "tags.html" .}}{{end}}
+    <footer>
+        <hr>
+        <p>&copy; 2024 - {{.Year}} <a href="/">{{.Config.SiteTitle}}</a> · Proudly powered by <a href="https://github.com/urkbio/purecho_go" target="_blank" rel="noopener noreferrer">Purecho_go</a></p>
+    </footer>
+{{end}}
+</body>
+</html>{{end}}
